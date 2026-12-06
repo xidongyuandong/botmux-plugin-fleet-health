@@ -1,0 +1,41 @@
+{
+  "name": "botmux-plugin-fleet-health",
+  "version": "0.1.0",
+  "description": "Botmux plugin: fleet health monitor with evidence-backed incidents and confirmation-gated repairs.",
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "validate": "node ./scripts/validate.mjs",
+    "test": "npm run build && npm run validate && node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "files": [
+    "dist/"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "botmux-plugin"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "service": {
+      "mode": "auto"
+    },
+    "id": "fleet-health",
+    "displayName": "Health Monitor"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xidongyuandong/botmux-plugin-fleet-health.git"
+  },
+  "homepage": "https://github.com/xidongyuandong/botmux-plugin-fleet-health#readme",
+  "bugs": {
+    "url": "https://github.com/xidongyuandong/botmux-plugin-fleet-health/issues"
+  }
+}

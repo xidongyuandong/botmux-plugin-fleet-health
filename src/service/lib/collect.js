@@ -1,0 +1,126 @@
+// Collector: the only module that talks to botmux / tmux. Read-only.
+import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { parseFleetState, parseObserve, parseStatusText } from './parse.js';
+import { redact } from './redact.js';
+
+function run(cmd, args, timeoutMs = 25_000) {
+  return new Promise(resolve => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, code: err?.code ?? 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+    });
+  });
+}
+
+/** Paths derived from the host-injected environment; never hard-coded. */
+export function resolvePaths(env = process.env) {
+  const bin = env.BOTMUX_BIN;
+  if (!bin) throw new Error('BOTMUX_BIN is not set; the service must run under the botmux plugin supervisor');
+  const root = env.BOTMUX_HEALTH_ROOT ?? join(bin, '..', '..');
+  return { bin, root, logsDir: join(root, 'logs'), fleetState: join(root, 'fleet-state.json') };
+}
+
+// The agent CLI itself: descend into it (jobs are its children) but do not count it.
+const CLI_BINARIES = new Set(['codex', 'claude']);
+// Tool servers the CLI keeps alive: neither counted nor descended into.
+const SERVER_BINARIES = new Set(['codekingy', 'SkyComputerUseClient', 'node_repl']);
+const SCRIPT_RUNNERS = new Set(['node', 'bun', 'python', 'python3', 'deno']);
+const SERVER_SCRIPT = /(?:^|[-_/])mcp(?:[-_.]|$)|mcp-server|code-review-graph|server\.mjs$/i;
+
+/**
+ * Role of a process from its argv, by executable/script basename only, so a
+ * real job like `npm run claude-build` is never mistaken for the CLI.
+ * @returns {'cli'|'server'|'job'}
+ */
+export function processRole(command) {
+  const argv = String(command ?? '').trim().split(/\s+/);
+  const exe = basename(argv[0] ?? '');
+  if (CLI_BINARIES.has(exe)) return 'cli';
+  if (SERVER_BINARIES.has(exe) || /^codex-(?:darwin|linux)/.test(exe)) return exe.startsWith('codex-') ? 'cli' : 'server';
+  if (exe === 'botmux' && argv[1] === 'mcp') return 'server';
+  if (SCRIPT_RUNNERS.has(exe)) {
+    const script = basename(argv.find((a, i) => i > 0 && !a.startsWith('-')) ?? '');
+    if (/^codex(?:\.js)?$/.test(script) || script === 'cli.js' && /claude-code/.test(command)) return 'cli';
+    if (SERVER_SCRIPT.test(script)) return 'server';
+  }
+  return 'job';
+}
+
+/** Count background jobs under a pane: descendants that are neither the CLI nor its tool servers. */
+async function backgroundJobCount(panePid) {
+  const ps = await run('ps', ['-ax', '-o', 'pid=,ppid=,command=']);
+  if (!ps.ok) return null;
+  const children = new Map();
+  const cmd = new Map();
+  for (const line of ps.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const [, pid, ppid, command] = m;
+    cmd.set(pid, command);
+    if (!children.has(ppid)) children.set(ppid, []);
+    children.get(ppid).push(pid);
+  }
+  let count = 0;
+  const stack = [...(children.get(String(panePid)) ?? [])];
+  while (stack.length) {
+    const pid = stack.pop();
+    const role = processRole(cmd.get(pid));
+    if (role === 'server') continue;
+    if (role === 'job') count++;
+    stack.push(...(children.get(pid) ?? []));
+  }
+  return count;
+}
+
+async function capturePane(tmuxSession) {
+  const cap = await run('tmux', ['-L', 'botmux', 'capture-pane', '-p', '-t', tmuxSession], 5_000);
+  if (!cap.ok) return null;
+  const pid = await run('tmux', ['-L', 'botmux', 'list-panes', '-t', tmuxSession, '-F', '#{pane_pid}'], 5_000);
+  const panePid = pid.ok ? Number(pid.stdout.trim().split('\n')[0]) : NaN;
+  return {
+    text: cap.stdout.split('\n').slice(-30).join('\n'),
+    backgroundJobs: Number.isFinite(panePid) ? await backgroundJobCount(panePid) : null,
+  };
+}
+
+/**
+ * Build one snapshot. Panes are captured only for stale-working candidates so
+ * a healthy fleet costs two CLI calls per cycle.
+ */
+export async function collect(paths, { staleWorkingMs, timeoutMs = 25_000 }) {
+  const now = Date.now();
+  const [status, observe, version] = await Promise.all([
+    run(paths.bin, ['status'], timeoutMs),
+    run(paths.bin, ['observe', '--include-task'], timeoutMs),
+    run(paths.bin, ['--version'], 10_000),
+  ]);
+  let observeParsed = { ok: false, reason: 'observe_failed', daemons: [] };
+  if (observe.ok) {
+    try { observeParsed = parseObserve(JSON.parse(observe.stdout)); } catch { observeParsed = { ok: false, reason: 'observe_unparseable', daemons: [] }; }
+  }
+  let fleet = {};
+  try { fleet = parseFleetState(JSON.parse(readFileSync(paths.fleetState, 'utf8'))); } catch { /* optional */ }
+
+  const panes = {};
+  for (const d of observeParsed.daemons) {
+    for (const s of d.sessions) {
+      const candidate = s.liveness === 'alive' && s.turn === 'working' && s.backendType === 'tmux'
+        && s.tmuxSession && s.lastActivityAt != null && now - s.lastActivityAt >= staleWorkingMs;
+      if (candidate) panes[s.tmuxSession] = await capturePane(s.tmuxSession);
+    }
+  }
+  const statusRows = status.ok ? parseStatusText(status.stdout) : [];
+  return {
+    now,
+    statusOk: status.ok && statusRows.length > 0,
+    statusError: status.ok ? null : redact(status.stderr.slice(-300)),
+    statusRows,
+    fleet,
+    observe: observeParsed,
+    panes,
+    binaryVersion: version.ok ? version.stdout.trim().split(/\s+/).pop() : null,
+  };
+}
+
+export { run };

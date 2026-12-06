@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parseObserve, parseStatusText } from '../src/service/lib/parse.js';
+import { STATUS_CONNECTING, STATUS_HEALTHY, STATUS_STOPPED } from './fixtures.js';
+
+test('status: only bot daemon rows, with Feishu connection state', () => {
+  const rows = parseStatusText(STATUS_HEALTHY);
+  assert.deepEqual(rows.map(r => r.name), ['botmux-0', 'botmux-1']);
+  assert.equal(rows[0].status, 'online');
+  assert.equal(rows[0].version, '3.59.40');
+  assert.deepEqual(rows[0].ws, { state: 'connected', attempts: 1, lastInbound: '2026-12-04T06:28:09.436Z' });
+});
+
+test('status: connecting, restarts and stopped rows', () => {
+  const [a, b] = parseStatusText(STATUS_CONNECTING);
+  assert.equal(a.ws.state, 'connecting');
+  assert.equal(a.ws.lastInbound, null);
+  assert.equal(b.restarts, 2);
+  const [s] = parseStatusText(STATUS_STOPPED);
+  assert.equal(s.status, 'stopped');
+  assert.equal(s.pid, null);
+  assert.equal(s.ws.state, 'offline');
+});
+
+test('status: unknown layout yields no rows (caller reports unknown)', () => {
+  assert.deepEqual(parseStatusText('something else entirely'), []);
+});
+
+test('observe: unsupported schema is not interpreted', () => {
+  const r = parseObserve({ schemaVersion: 2, daemons: [{ sessions: [{}] }] });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'observe_schema_2');
+  assert.deepEqual(r.daemons, []);
+});
+
+test('observe: flattens session fields', () => {
+  const r = parseObserve({
+    schemaVersion: 1, observedAt: 1,
+    daemons: [{ larkAppId: 'cli_x', probe: { status: 'ok' }, sessions: [{
+      identity: { sessionId: 's1', larkAppId: 'cli_x', botName: 'b' }, cli: { id: 'codex' },
+      backend: { type: 'tmux', sessionName: 'bmx-s1' }, liveness: 'alive', turn: 'working',
+      queued: false, closed: false, lastActivityAt: 5, rawStatus: 'working',
+    }] }],
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.daemons[0].sessions[0].tmuxSession, 'bmx-s1');
+  assert.equal(r.daemons[0].sessions[0].turn, 'working');
+});
