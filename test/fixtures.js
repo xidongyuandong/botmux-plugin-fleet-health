@@ -13,6 +13,26 @@ export const STATUS_HEALTHY = `supervisor 在线 (pid 16144, 自 2026-12-04T03:4
   topic-index         16187  online        0  -     -        —
 `;
 
+// Custom-named bot daemons next to numbered ones (botmux-<name> from onboarding,
+// review of plugin-market#7). Infrastructure rows carry no appId in fleet-state.
+export const STATUS_NAMED = `supervisor 在线 (pid 16144, 自 2026-12-04T03:47:01.351Z)
+  NAME                  PID  STATUS        ↺  EXIT  VERSION  LARK WS
+  botmux-0            16165  online        0  -     3.59.40  connected attempts=1 last-inbound=2026-12-04T06:28:09.436Z
+  botmux-dashboard    16185  online        0  -     -        —
+  botmux-claude       16170  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-Claude-Neon      -  stopped       3  1     -        offline
+  botmux-aiden-x.codex 16172 online        0  -     3.59.40  connected attempts=2 last-inbound=—
+  topic-index         16187  online        0  -     -        —
+`;
+
+export const FLEET_NAMED = {
+  'botmux-0': { appId: 'cli_0', restarts: 0, status: 'online', lastExitCode: null },
+  'botmux-claude': { appId: 'cli_claude', restarts: 0, status: 'online', lastExitCode: null },
+  'botmux-Claude-Neon': { appId: 'cli_neon', restarts: 3, status: 'stopped', lastExitCode: 1 },
+  'botmux-aiden-x.codex': { appId: 'cli_aiden', restarts: 0, status: 'online', lastExitCode: null },
+  'botmux-dashboard': { appId: null, restarts: 0, status: 'online', lastExitCode: null },
+};
+
 export const STATUS_CONNECTING = `supervisor 在线 (pid 16144, 自 2026-12-04T03:47:01.351Z)
   NAME                  PID  STATUS        ↺  EXIT  VERSION  LARK WS
   botmux-0            16165  online        0  -     3.59.40  connecting since 2026-12-04T03:47:07.932Z attempts=1 last-inbound=—

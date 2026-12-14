@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { checkBearer, SERVICE_TOKEN_ENV } from './lib/auth.js';
 import { collect, resolvePaths, run } from './lib/collect.js';
 import { DEFAULTS, detect, reconcile } from './lib/detect.js';
 import { readNewLogLines } from './lib/logs.js';
@@ -14,6 +15,10 @@ const store = createStore(process.env.BOTMUX_PLUGIN_HOME ?? process.cwd());
 // The Dashboard proxy always rewrites Host to 127.0.0.1:<port>; anything else
 // (e.g. a DNS-rebinding page) is refused.
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+// Mutating routes require the host-injected token (see lib/auth.js). Read-only
+// routes stay open to loopback so the host-side CLI, which does not receive the
+// token, keeps working; their payloads are already redacted.
+const serviceToken = process.env[SERVICE_TOKEN_ENV] ?? '';
 
 let state = store.read('state.json', { incidents: [], detectState: {}, logCursors: {}, lastCheckAt: null });
 let latest = null;
@@ -30,8 +35,8 @@ function enqueue(fn) {
   return p;
 }
 
-async function checkOnce({ timeoutMs } = {}) {
-  const snap = await collect(paths, { ...DEFAULTS, ...(timeoutMs ? { timeoutMs } : {}) });
+async function checkOnce({ timeoutMs, observeScope } = {}) {
+  const snap = await collect(paths, { ...DEFAULTS, ...(timeoutMs ? { timeoutMs } : {}), ...(observeScope ? { observeScope } : {}) });
   const logs = readNewLogLines(paths.logsDir, state.logCursors);
   const { incidents, next, frozenKinds } = detect({ ...snap, logFaults: logs.faults }, state.detectState);
   const monitorIssues = [
@@ -74,13 +79,15 @@ function loopCheck() {
 }
 
 /** A brand-new collection, queued after anything in flight. Rejects on failure. */
-function freshCheck() {
-  return enqueue(() => checkOnce({ timeoutMs: 10_000 })).catch(err => { recordFailure(err); throw err; });
+function freshCheck({ observeScope } = {}) {
+  return enqueue(() => checkOnce({ timeoutMs: observeScope === 'full' ? 20_000 : 10_000, observeScope }))
+    .catch(err => { recordFailure(err); throw err; });
 }
 
 const playbooks = createPlaybooks({
   run, paths, store, redact,
-  collectFresh: freshCheck,
+  // Restart decisions need every non-closed session, not only active ones.
+  collectFresh: () => freshCheck({ observeScope: 'full' }),
   getIncidents: () => state.incidents,
 });
 
@@ -131,6 +138,11 @@ const server = createServer(async (req, res) => {
   if (!ALLOWED_HOSTS.has(String(req.headers.host ?? ''))) return send(res, 421, { ok: false, reason: 'host_not_allowed' });
   const url = new URL(req.url ?? '/', 'http://localhost');
   const p = url.pathname;
+  if (req.method !== 'GET') {
+    const auth = checkBearer(req.headers.authorization, serviceToken);
+    if (auth === 'not_configured') return send(res, 503, { ok: false, reason: 'auth_not_configured' });
+    if (auth !== 'ok') return send(res, 401, { ok: false, reason: 'unauthorized' });
+  }
   try {
     if (req.method === 'GET' && p === '/health') {
       return send(res, 200, { ok: true, pid: process.pid, startedAt, lastCheckAt: state.lastCheckAt, checkError, consecutiveFailures });

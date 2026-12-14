@@ -1,13 +1,31 @@
 // Parsers for botmux CLI output. Pure functions: no I/O, safe to unit test.
 
-const STATUS_ROW = /^\s+(botmux-\d+)\s+(\d+|-)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/;
+// Bot daemons are `botmux-<name>`: onboarding numbers them (`botmux-0`) but a
+// user-chosen name is first class (`botmux-claude`, `botmux-Claude-Neon`).
+const STATUS_ROW = /^\s+(botmux-[A-Za-z0-9._-]+)\s+(\d+|-)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/;
+// Supervisor-managed processes that share the prefix but are not bots.
+const INFRA_NAMES = new Set(['botmux-dashboard']);
 
 /**
- * Parse `botmux status` text into per-daemon rows. Only `botmux-<n>` rows are
- * bot daemons; dashboard / topic-index rows are ignored. Unknown layout yields
- * an empty list so callers report `unknown`, never `healthy`.
+ * Whether a parsed `botmux-*` row is infrastructure rather than a bot daemon.
+ * fleet-state is authoritative when it knows the name: a bot has an appId.
+ * Otherwise (fleet-state unreadable or lagging) known infrastructure names and
+ * rows with neither a version nor a Feishu connection column are excluded.
  */
-export function parseStatusText(text) {
+function isInfraRow(row, fleet) {
+  const known = fleet?.[row.name];
+  if (known) return !known.appId;
+  return INFRA_NAMES.has(row.name) || (row.version == null && row.ws.state === 'unknown');
+}
+
+/**
+ * Parse `botmux status` text into bot daemon rows. Infrastructure rows
+ * (dashboard, topic-index) are excluded. Unknown layout yields an empty list so
+ * callers report `unknown`, never `healthy`.
+ * @param {string} text
+ * @param {{ fleet?: Record<string, { appId: string|null }> }} [options]
+ */
+export function parseStatusText(text, { fleet } = {}) {
   const rows = [];
   for (const line of String(text ?? '').split('\n')) {
     const m = STATUS_ROW.exec(line);
@@ -23,7 +41,7 @@ export function parseStatusText(text) {
       ws: parseWs(ws),
     });
   }
-  return rows;
+  return rows.filter(row => !isInfraRow(row, fleet));
 }
 
 function parseWs(raw) {

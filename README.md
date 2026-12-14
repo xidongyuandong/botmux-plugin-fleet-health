@@ -5,7 +5,7 @@ incidents, shows them on a Dashboard page, and offers repairs that only run
 after a dry run and an explicit confirmation.
 
 - **Status:** derived project (not official Botmux). Scaffolded with
-  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.0.
+  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.1.
 - **Package:** `botmux-plugin-fleet-health`, plugin id `fleet-health`. Not published to npm.
 - **Tested against:** Botmux 3.59.40 on macOS (tmux backend).
 
@@ -22,10 +22,10 @@ persistent part of Botmux.
 
 | Part | Behaviour |
 | --- | --- |
-| Host Service (`mode: auto`, `127.0.0.1:9360` only) | Every 60 s: `botmux status`, `botmux observe --include-task`, `fleet-state.json`, new daemon-log lines (byte cursors, first run is a baseline), tmux pane + process tree only for stale-working candidates |
+| Host Service (`mode: auto`, `127.0.0.1:9360` only) | Every 60 s: `botmux status`, `botmux observe --active`, `fleet-state.json`, new daemon-log lines (byte cursors, first run is a baseline), tmux pane + process tree only for stale-working candidates |
 | Detectors | `transport_down`, `observe_unavailable`, `bot_offline` (incl. Feishu not connected after a 3 min grace), `ws_reconnect_storm`, `crash_loop`, `version_drift`, `stale_working`, `queue_blocked`, `log_error_burst`, `submit_unconfirmed` |
 | Incidents | Fingerprinted, deduplicated, `open → acknowledged → resolved`; log-derived ones stay open until acknowledged or 24 h |
-| Repair `restart_daemon` | Never automatic. Dry run returns the plan and a single-use 5-minute token, and is refused while any real turn is running (confirmed-stale sessions excluded). Apply re-checks, runs `botmux restart`, then counts as verified only when every bot is online and connected |
+| Repair `restart_daemon` | Never automatic. Dry run returns the plan and a single-use 5-minute token, and is refused while any real turn is running (confirmed-stale sessions excluded). Apply re-checks with the full `botmux observe`, runs `botmux restart`, then counts as verified only when every expected bot (bot rows before the restart plus every `fleet-state.json` entry with an appId) has a row again, runs a new process, and is online and connected; otherwise it returns the missing or unhealthy bots |
 | Dashboard `#/plugins/fleet-health` | Status, bots, incidents with evidence, acknowledge / repair buttons, redacted live log, audit log. Reaches the service only through the Dashboard's admin + CSRF proxy |
 | CLI | `botmux fleet-health:status`, `botmux fleet-health:incidents [--all]` |
 
@@ -35,9 +35,21 @@ spinner, no background job runs under the pane, and that same quiet state has
 held across checks for at least 60 s. Without that evidence it stays `info`
 and offers no repair.
 
+Bot daemons are the `botmux-<name>` rows of `botmux status`, numbered or
+custom-named (`botmux-claude`). `fleet-state.json` decides what is a bot: an
+entry without an appId (such as `botmux-dashboard`) is infrastructure.
+
 The restart guard refuses on any unknown state (failed `status`/`observe`, a
-failed daemon probe, fewer observed daemons than running bots) and passes only
-sessions proven idle, dormant, closed, or confirmed stale without queued input.
+failed daemon probe, fewer observed daemons than running bots, a
+`fleet-state.json` bot without a `status` row) and passes only sessions proven
+idle, dormant, closed, or confirmed stale without queued input.
+
+Mutating service routes (`POST /api/check`, acknowledge, dry run, apply)
+require the per-plugin token the host injects as
+`BOTMUX_PLUGIN_CARD_ACTION_TOKEN`, sent by the Dashboard proxy as
+`Authorization: Bearer …`; without a configured token they return 503. Read
+routes stay open on loopback for the CLI, which does not receive that token;
+their payloads are redacted.
 
 Not included yet: Feishu alert cards, MCP tools / agent diagnosis (deferred),
 per-session stale clearing (Botmux has no API for it; the restart is the only
@@ -46,7 +58,7 @@ proven fix — the root cause belongs upstream).
 ## Install
 
 ```bash
-botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.0
+botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.1
 botmux plugin enable fleet-health
 botmux plugin service start fleet-health   # mode=auto: also starts with `botmux start`
 ```
@@ -57,12 +69,33 @@ Then open the Dashboard page `#/plugins/fleet-health`.
 
 ```bash
 npm install
-npm test                     # build + manifest validation + 43 unit/e2e tests
+npm test                     # build + manifest validation + 89 unit/e2e tests
 botmux plugin install . --link && botmux plugin enable fleet-health
 botmux plugin service start fleet-health
 ```
 
 State lives in `~/.botmux/plugins/fleet-health/state/` (`state.json`, `audit.jsonl`).
+Logs and `fleet-state.json` are read from the Botmux config directory: the
+`BOTMUX_HEALTH_ROOT` override, else two levels above the plugin home, else two
+levels above the `botmux` binary. tmux panes are read on the socket named by
+`BOTMUX_TMUX_SOCKET` (default `botmux`), as the host does.
+
+## Changes in 0.1.1
+
+Fixes from the plugin-market review (botmux-ai/plugin-market#7):
+
+- Custom-named bot daemons (`botmux-claude`) are monitored; before, only
+  `botmux-<number>` rows were parsed, so named bots had no incidents and were
+  left out of restart verification.
+- Restart verification checks the expected bot set, so a bot whose row is
+  missing after the restart, or whose pid did not change, is reported
+  `unverified` with the bot names instead of `verified`.
+- Mutating routes require the host Bearer token.
+- The config root prefers the plugin home over the binary location, so
+  non-standard binary locations no longer point logs at the wrong directory.
+- Periodic checks use `observe --active` instead of the full list with task
+  states (the plugin never read them); a full `observe` that outgrows its
+  buffer is reported as `observe_too_large`.
 
 ## Status as of 2026-12-07
 

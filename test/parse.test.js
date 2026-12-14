@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseObserve, parseStatusText } from '../src/service/lib/parse.js';
-import { STATUS_CONNECTING, STATUS_HEALTHY, STATUS_STOPPED } from './fixtures.js';
+import { FLEET_NAMED, STATUS_CONNECTING, STATUS_HEALTHY, STATUS_NAMED, STATUS_STOPPED } from './fixtures.js';
 
 test('status: only bot daemon rows, with Feishu connection state', () => {
   const rows = parseStatusText(STATUS_HEALTHY);
@@ -45,4 +45,23 @@ test('observe: flattens session fields', () => {
   assert.equal(r.ok, true);
   assert.equal(r.daemons[0].sessions[0].tmuxSession, 'bmx-s1');
   assert.equal(r.daemons[0].sessions[0].turn, 'working');
+});
+
+test('status [market#7 P1]: custom-named bot daemons are parsed, infrastructure rows are not', () => {
+  const rows = parseStatusText(STATUS_NAMED);
+  assert.deepEqual(rows.map(r => r.name), ['botmux-0', 'botmux-claude', 'botmux-Claude-Neon', 'botmux-aiden-x.codex']);
+  const neon = rows.find(r => r.name === 'botmux-Claude-Neon');
+  assert.equal(neon.status, 'stopped');
+  assert.equal(neon.pid, null);
+  assert.equal(neon.ws.state, 'offline');
+});
+
+test('status [market#7 P1]: fleet-state is authoritative for which rows are bots', () => {
+  const fleet = { ...FLEET_NAMED, 'botmux-claude': { ...FLEET_NAMED['botmux-claude'], appId: null } };
+  const rows = parseStatusText(STATUS_NAMED, { fleet });
+  // An entry without appId is infrastructure even if its row looks like a bot.
+  assert.deepEqual(rows.map(r => r.name), ['botmux-0', 'botmux-Claude-Neon', 'botmux-aiden-x.codex']);
+  // A bot that fleet-state does not know yet is still kept (fleet-state may lag).
+  assert.ok(parseStatusText(STATUS_NAMED, { fleet: { 'botmux-0': FLEET_NAMED['botmux-0'] } })
+    .some(r => r.name === 'botmux-claude'));
 });

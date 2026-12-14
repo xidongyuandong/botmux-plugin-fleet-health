@@ -8,7 +8,9 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { STATUS_HEALTHY } from './fixtures.js';
+import { FLEET_NAMED, STATUS_HEALTHY } from './fixtures.js';
+
+const TOKEN = 'e2e-host-token-0123456789abcdef';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverJs = join(here, '..', 'dist', 'service', 'server.js');
@@ -38,16 +40,19 @@ function sessionObs(turn) {
   };
 }
 
-async function startService(scenario) {
+async function startService(scenario, { token = TOKEN, fleet } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'health-e2e-'));
   mkdirSync(join(dir, 'logs'));
   writeFileSync(join(dir, 'logs', 'daemon-0-err.log'), '');
+  if (fleet) writeFileSync(join(dir, 'fleet-state.json'), JSON.stringify({ procs: Object.entries(fleet).map(([name, f]) => ({ name, ...f })) }));
   const scenarioFile = join(dir, 'scenario.json');
   writeFileSync(scenarioFile, JSON.stringify(scenario));
   const port = await freePort();
   const child = spawn(process.execPath, [serverJs], {
     env: { ...process.env, PORT: String(port), BOTMUX_BIN: fake, BOTMUX_HEALTH_ROOT: dir, BOTMUX_PLUGIN_HOME: dir,
-      FAKE_BOTMUX_SCENARIO: scenarioFile, BOTMUX_HEALTH_INTERVAL_MS: '600000' },
+      FAKE_BOTMUX_SCENARIO: scenarioFile, BOTMUX_HEALTH_INTERVAL_MS: '600000',
+      // Injected by the host plugin supervisor; the Dashboard proxy forwards it as a Bearer token.
+      BOTMUX_PLUGIN_CARD_ACTION_TOKEN: token ?? '' },
     stdio: 'ignore',
   });
   children.push(child);
@@ -57,7 +62,7 @@ async function startService(scenario) {
     await new Promise(r => setTimeout(r, 100));
   }
   const api = async (path, body) => (await fetch(`${base}${path}`, body === undefined ? {} : {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` }, body: JSON.stringify(body),
   })).json();
   return { api, dir, scenarioFile, child, port };
 }
@@ -147,8 +152,66 @@ test('e2e [review#12]: foreign Host header is refused (DNS rebinding)', async ()
 
 test('e2e [review#12]: invalid JSON body and null body are handled', async () => {
   const { port } = await startService({ status: STATUS_HEALTHY, observe: sessionObs(null) });
-  const bad = await fetch(`http://127.0.0.1:${port}/api/playbooks/restart_daemon/apply`, { method: 'POST', body: '{nope' });
+  const headers = { authorization: `Bearer ${TOKEN}` };
+  const bad = await fetch(`http://127.0.0.1:${port}/api/playbooks/restart_daemon/apply`, { method: 'POST', headers, body: '{nope' });
   assert.equal(bad.status, 400);
-  const nul = await fetch(`http://127.0.0.1:${port}/api/playbooks/restart_daemon/apply`, { method: 'POST', body: 'null' });
+  const nul = await fetch(`http://127.0.0.1:${port}/api/playbooks/restart_daemon/apply`, { method: 'POST', headers, body: 'null' });
   assert.equal((await nul.json()).reason, 'token_required');
+});
+
+// ---- market#7 review -------------------------------------------------------
+
+test('e2e [market#7 P2-1]: mutating routes require the host Bearer token; reads stay open', async () => {
+  const { port, scenarioFile } = await startService({ status: STATUS_STOPPED, observe: sessionObs(null) });
+  const base = `http://127.0.0.1:${port}`;
+  const post = (path, headers = {}) => fetch(`${base}${path}`, { method: 'POST', headers, body: '{}' });
+  for (const path of ['/api/check', '/api/playbooks/restart_daemon/dry-run', '/api/playbooks/restart_daemon/apply', '/api/incidents/x/ack']) {
+    assert.equal((await post(path)).status, 401, `${path} without Authorization`);
+    assert.equal((await post(path, { authorization: 'Bearer wrong-token-0123456789abcdefgh' })).status, 401, `${path} wrong token`);
+  }
+  assert.equal((await fetch(`${base}/api/state`)).status, 200);
+  assert.equal((await post('/api/check', { authorization: `Bearer ${TOKEN}` })).status, 200);
+  assert.ok(!readFileSync(`${scenarioFile}.calls`, 'utf8').includes('restart'));
+});
+
+test('e2e [market#7 P2-1]: without a host token every mutating route fails closed', async () => {
+  const { port } = await startService({ status: STATUS_STOPPED, observe: sessionObs(null) }, { token: null });
+  const r = await fetch(`http://127.0.0.1:${port}/api/playbooks/restart_daemon/dry-run`, {
+    method: 'POST', headers: { authorization: 'Bearer ' }, body: '{}',
+  });
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).reason, 'auth_not_configured');
+});
+
+test('e2e [market#7 P2-3]: periodic checks read `observe --active`; restart re-checks read the full list', async () => {
+  const { api, scenarioFile } = await startService({ status: STATUS_STOPPED, observe: sessionObs(null) });
+  await api('/api/check', {});
+  await api('/api/playbooks/restart_daemon/dry-run', {});
+  const observeCalls = readFileSync(`${scenarioFile}.calls`, 'utf8').split('\n').filter(l => l.startsWith('observe'));
+  assert.ok(observeCalls.includes('observe --active'));
+  assert.ok(observeCalls.includes('observe'));
+  assert.ok(!observeCalls.some(l => l.includes('--include-task')));
+});
+
+const NAMED_BEFORE = `supervisor 在线 (pid 1, 自 2026-12-04T03:47:01.351Z)
+  NAME                  PID  STATUS        ↺  EXIT  VERSION  LARK WS
+  botmux-0            16165  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-dashboard    16185  online        0  -     -        —
+  botmux-claude       16170  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+`;
+const NAMED_FLEET = { 'botmux-0': FLEET_NAMED['botmux-0'], 'botmux-claude': FLEET_NAMED['botmux-claude'], 'botmux-dashboard': FLEET_NAMED['botmux-dashboard'] };
+const namedObs = () => ({
+  schemaVersion: 1, observedAt: Date.now(),
+  daemons: ['cli_0', 'cli_claude'].map(larkAppId => ({ larkAppId, probe: { status: 'ok' }, sessions: [] })),
+});
+
+test('e2e [market#7 P1]: the built service monitors and plans custom-named bots, not infrastructure rows', async () => {
+  // The unverified-after-restart path is covered in playbooks.test.js; here the
+  // real service would wait its full 3-minute verification window.
+  const { api } = await startService({ status: NAMED_BEFORE, observe: namedObs() }, { fleet: NAMED_FLEET });
+  const state = await api('/api/check', {});
+  assert.deepEqual(state.bots.map(b => b.name), ['botmux-0', 'botmux-claude']);
+  const plan = await api('/api/playbooks/restart_daemon/dry-run', {});
+  assert.equal(plan.ok, true);
+  assert.deepEqual(plan.plan.bots, ['botmux-0', 'botmux-claude']);
 });

@@ -180,3 +180,68 @@ test('guard [re-review B]: without fleet-state, fewer observed daemons than runn
   snap.observe.daemons.pop(); // STATUS_HEALTHY has 2 online bot daemons; observe now has 1.
   assert.ok(restartSafety(snap, []).unknown.some(u => u.startsWith('daemon_count_mismatch')));
 });
+
+// ---- market#7 review: verification must cover the authoritative bot set ----
+
+const NAMED_TEXT = `  NAME                  PID  STATUS        ↺  EXIT  VERSION  LARK WS
+  botmux-0              100  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-1              101  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-claude         300  online        0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-dashboard      400  online        0  -     -        —
+`;
+const NAMED_FLEET = {
+  'botmux-0': { appId: 'cli_0' }, 'botmux-1': { appId: 'cli_1' }, 'botmux-claude': { appId: 'cli_c' },
+  'botmux-dashboard': { appId: null },
+};
+const DAEMONS = ['cli_0', 'cli_1', 'cli_c'].map(larkAppId => ({ larkAppId, probeOk: true, sessions: [] }));
+const namedView = ({ pids = {}, drop = [], fleet = NAMED_FLEET } = {}) => () => ({
+  statusOk: true,
+  statusRows: parseStatusText(NAMED_TEXT, { fleet })
+    .filter(r => !drop.includes(r.name))
+    .map(r => (r.name in pids ? { ...r, pid: pids[r.name] } : r)),
+  fleet,
+  observe: { ok: true, daemons: DAEMONS }, panes: {},
+});
+
+test('verify [market#7 P1-1]: a custom-named bot whose pid did not change is not verified', async () => {
+  const { pb, store } = harness({ views: [namedView(), namedView(), namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201 } })] });
+  const plan = await pb.dryRun('restart_daemon');
+  assert.deepEqual(plan.plan.bots.sort(), ['botmux-0', 'botmux-1', 'botmux-claude']);
+  const r = await pb.apply('restart_daemon', plan.token, 't');
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'not_verified_within_timeout');
+  assert.deepEqual(r.problems, [{ name: 'botmux-claude', why: 'not_replaced' }]);
+  assert.equal(store.readAudit().at(-1).outcome, 'unverified');
+});
+
+test('verify [market#7 P1-2]: a bot row missing after restart is not verified, even if the rest is healthy', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 }, drop: ['botmux-1'] });
+  const { pb } = harness({ views: [namedView(), namedView(), after] });
+  const plan = await pb.dryRun('restart_daemon');
+  const r = await pb.apply('restart_daemon', plan.token, 't');
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.problems, [{ name: 'botmux-1', why: 'missing' }]);
+});
+
+test('verify [market#7 P1-2]: without fleet-state, the pre-restart rows are the expected set', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-claude': 301 }, drop: ['botmux-1'], fleet: {} });
+  const { pb } = harness({ views: [namedView({ fleet: {} }), namedView({ fleet: {} }), after] });
+  const plan = await pb.dryRun('restart_daemon');
+  const r = await pb.apply('restart_daemon', plan.token, 't');
+  assert.deepEqual(r.problems, [{ name: 'botmux-1', why: 'missing' }]);
+});
+
+test('verify [market#7]: every expected bot replaced, online and connected -> verified with the full count', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const { pb } = harness({ views: [namedView(), namedView(), after] });
+  const plan = await pb.dryRun('restart_daemon');
+  const r = await pb.apply('restart_daemon', plan.token, 't');
+  assert.deepEqual(r, { ok: true, verified: true, bots: 3 });
+});
+
+test('guard [market#7]: a fleet-state bot without a status row makes the state unknown', () => {
+  const snap = namedView({ drop: ['botmux-claude'] })();
+  assert.ok(restartSafety(snap, []).unknown.includes('status_row_missing:botmux-claude'));
+  // Infrastructure entries (no appId) are not expected to have a bot row.
+  assert.ok(!restartSafety(namedView()(), []).unknown.some(u => u.startsWith('status_row_missing')));
+});

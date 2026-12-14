@@ -21,8 +21,12 @@ export function restartSafety(snapshot, incidents) {
   const daemons = snapshot?.observe?.daemons ?? [];
   for (const d of daemons) if (!d.probeOk) unknown.push(`probe_failed:${d.larkAppId}`);
   const observed = new Set(daemons.map(d => d.larkAppId));
+  const rowNames = new Set((snapshot?.statusRows ?? []).map(r => r.name));
   for (const [name, f] of Object.entries(snapshot?.fleet ?? {})) {
     if (f.appId && !observed.has(f.appId)) unknown.push(`daemon_not_observed:${name}`);
+    // A registered bot that `status` did not yield a row for would otherwise be
+    // outside the plan and the post-restart verification.
+    if (f.appId && snapshot?.statusOk && !rowNames.has(name)) unknown.push(`status_row_missing:${name}`);
   }
   // fleet-state.json may be unreadable; then every running bot daemon in
   // `status` must still be matched by an observed daemon.
@@ -47,6 +51,34 @@ export function restartSafety(snapshot, incidents) {
     }
   }
   return { unknown, blocking, safe: unknown.length === 0 && blocking.length === 0 };
+}
+
+/**
+ * Bots a restart must bring back: every bot row seen before the restart plus
+ * every fleet-state entry with an appId. Verification is checked against this
+ * set, never against whichever rows happen to be visible afterwards.
+ */
+export function expectedBots(snapshot) {
+  const names = new Set((snapshot?.statusRows ?? []).map(r => r.name));
+  for (const [name, f] of Object.entries(snapshot?.fleet ?? {})) if (f.appId) names.add(name);
+  return [...names].sort();
+}
+
+/**
+ * Per-bot problems of a post-restart snapshot; empty means verified.
+ * @returns {{name:string, why:'missing'|'not_replaced'|'not_online'|'not_connected'}[]}
+ */
+export function restartProblems(expected, before, rows) {
+  const byName = new Map(rows.map(r => [r.name, r]));
+  const problems = [];
+  for (const name of expected) {
+    const row = byName.get(name);
+    if (!row) problems.push({ name, why: 'missing' });
+    else if (row.pid == null || row.pid === before.get(name)) problems.push({ name, why: 'not_replaced' });
+    else if (row.status !== 'online') problems.push({ name, why: 'not_online' });
+    else if (row.ws.state !== 'connected') problems.push({ name, why: 'not_connected' });
+  }
+  return problems;
 }
 
 /** Back-compat helper used by tests and the dashboard summary. */
@@ -82,7 +114,7 @@ export function createPlaybooks({
     const plan = {
       playbook: 'restart_daemon',
       steps: ['re-check fleet state', 'botmux restart', 'poll until every bot runs a new process and is online + connected', 'record result'],
-      bots: snap.statusRows.map(r => r.name),
+      bots: expectedBots(snap),
       blocking: safety.blocking,
       unknown: safety.unknown,
     };
@@ -96,18 +128,18 @@ export function createPlaybooks({
     return { ok: true, plan, token, expiresInSec: TOKEN_TTL_MS / 1000 };
   }
 
-  async function verifyRestart(before, startedAt, windowMs = VERIFY_TIMEOUT_MS) {
+  async function verifyRestart(expected, before, startedAt, windowMs = VERIFY_TIMEOUT_MS) {
     const deadline = now() + windowMs;
     let last = null;
+    let problems = expected.map(name => ({ name, why: 'missing' }));
     while (now() < deadline) {
       await sleep(5_000);
       last = await fresh();
-      if (last.failed || last.now <= startedAt || !last.statusOk || last.statusRows.length === 0) continue;
-      const replaced = last.statusRows.every(r => r.pid != null && r.pid !== before.get(r.name));
-      const healthy = last.statusRows.every(r => r.status === 'online' && r.ws.state === 'connected');
-      if (replaced && healthy) return { verified: true, rows: last.statusRows };
+      if (last.failed || last.now <= startedAt || !last.statusOk) continue;
+      problems = restartProblems(expected, before, last.statusRows);
+      if (expected.length > 0 && problems.length === 0) return { verified: true, rows: last.statusRows, problems };
     }
-    return { verified: false, rows: last?.statusRows ?? [] };
+    return { verified: false, rows: last?.statusRows ?? [], problems };
   }
 
   async function applyRestart(token, actor) {
@@ -132,22 +164,23 @@ export function createPlaybooks({
         return { ok: false, reason: safety.unknown.length ? 'state_unknown' : 'active_turns', blocking: safety.blocking, unknown: safety.unknown };
       }
       const before = new Map(recheck.statusRows.map(r => [r.name, r.pid]));
+      const expected = expectedBots(recheck);
       safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'started' });
       const startedAt = now();
       const res = await run(paths.bin, ['restart'], 120_000);
       // Verify even when the command failed or timed out: the fleet may be
       // half-restarted and the user needs the observed state, not a guess.
-      const v = await verifyRestart(before, startedAt, res.ok ? VERIFY_TIMEOUT_MS : VERIFY_AFTER_FAILURE_MS);
+      const v = await verifyRestart(expected, before, startedAt, res.ok ? VERIFY_TIMEOUT_MS : VERIFY_AFTER_FAILURE_MS);
       if (!res.ok) {
         safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'command_failed', code: res.code, stderr: redact(res.stderr.slice(-300)), verified: v.verified });
-        return { ok: false, reason: 'command_failed', code: res.code, verified: v.verified, rows: v.rows };
+        return { ok: false, reason: 'command_failed', code: res.code, verified: v.verified, rows: v.rows, problems: v.problems };
       }
       if (v.verified) {
-        safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'verified', bots: v.rows.length });
-        return { ok: true, verified: true, bots: v.rows.length };
+        safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'verified', bots: expected.length });
+        return { ok: true, verified: true, bots: expected.length };
       }
-      safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'unverified', rows: v.rows });
-      return { ok: false, reason: 'not_verified_within_timeout', rows: v.rows };
+      safeAudit(store, { playbook: 'restart_daemon', actor, outcome: 'unverified', rows: v.rows, problems: v.problems });
+      return { ok: false, reason: 'not_verified_within_timeout', rows: v.rows, problems: v.problems };
     } finally {
       applying = false;
     }
