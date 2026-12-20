@@ -9,7 +9,7 @@ import { createPlaybooks, restartSafety } from '../src/service/lib/playbooks.js'
 import { createStore } from '../src/service/lib/store.js';
 import { NOW, STATUS_HEALTHY, observeIncident20261204, panesForStale } from './fixtures.js';
 
-const FLEET = { 'botmux-0': { appId: 'cli_app_a', restarts: 0 } };
+const FLEET = { 'botmux-0': { appId: 'cli_app_a', restarts: 0 }, 'botmux-1': { appId: 'cli_app_b', restarts: 0 } };
 
 function incidentSnap() {
   return { now: NOW, statusOk: true, statusRows: parseStatusText(STATUS_HEALTHY), fleet: FLEET, observe: observeIncident20261204(), panes: panesForStale(), logFaults: [] };
@@ -228,7 +228,9 @@ test('verify [market#7 P1-2]: without fleet-state, the pre-restart rows are the 
   const { pb } = harness({ views: [namedView({ fleet: {} }), namedView({ fleet: {} }), after] });
   const plan = await pb.dryRun('restart_daemon');
   const r = await pb.apply('restart_daemon', plan.token, 't');
-  assert.deepEqual(r.problems, [{ name: 'botmux-1', why: 'missing' }]);
+  // Without fleet-state the vanished row's daemon, still observed, is also
+  // reported as unaccounted for (3 observed daemons, 2 online rows).
+  assert.deepEqual(r.problems, [{ name: 'botmux-1', why: 'missing' }, { name: 'count:3/2', why: 'unmapped_daemon' }]);
 });
 
 test('verify [market#7]: every expected bot replaced, online and connected -> verified with the full count', async () => {
@@ -244,4 +246,87 @@ test('guard [market#7]: a fleet-state bot without a status row makes the state u
   assert.ok(restartSafety(snap, []).unknown.includes('status_row_missing:botmux-claude'));
   // Infrastructure entries (no appId) are not expected to have a bot row.
   assert.ok(!restartSafety(namedView()(), []).unknown.some(u => u.startsWith('status_row_missing')));
+});
+
+// ---- market#7 re-review of v0.1.1: observe-only daemons ----------------------
+
+const withOrphan = (v, id = 'cli_extra_orphan') => () => {
+  const snap = v();
+  return { ...snap, observe: { ...snap.observe, daemons: [...snap.observe.daemons, { larkAppId: id, probeOk: true, sessions: [] }] } };
+};
+
+test('guard [market#7 P1-4]: an observed daemon that maps to no fleet bot makes the state unknown', () => {
+  const r = restartSafety(withOrphan(namedView())(), []);
+  assert.equal(r.safe, false);
+  assert.ok(r.unknown.includes('observe_daemon_unmapped:cli_extra_orphan'), JSON.stringify(r.unknown));
+  assert.ok(restartSafety(namedView()(), []).safe, 'fully mapped fleet stays safe');
+});
+
+test('guard [market#7 P1-4]: without fleet-state, more observed daemons than bot rows is unknown', () => {
+  const snap = withOrphan(namedView({ fleet: {} }))();
+  assert.ok(restartSafety(snap, []).unknown.includes('observe_daemon_unmapped:count:4/3'));
+});
+
+test('verify [market#7 P1-4]: reviewer sequence - observe-only daemon never yields verified and restart is not run', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const { pb, calls } = harness({ views: [withOrphan(namedView()), withOrphan(namedView()), withOrphan(after)] });
+  const plan = await pb.dryRun('restart_daemon');
+  assert.equal(plan.ok, false);
+  assert.equal(plan.reason, 'state_unknown');
+  assert.equal(calls.length, 0);
+});
+
+test('verify [market#7 P1-4]: a daemon that appears unmapped only after the restart is a problem, not verified', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const { pb } = harness({ views: [namedView(), namedView(), withOrphan(after)] });
+  const plan = await pb.dryRun('restart_daemon');
+  const r = await pb.apply('restart_daemon', plan.token, 't');
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.problems, [{ name: 'cli_extra_orphan', why: 'unmapped_daemon' }]);
+});
+
+test('verify [market#7 P1-4]: observe unreadable after the restart is not verified', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const blind = () => ({ ...after(), observe: { ok: false, reason: 'observe_failed', daemons: [] } });
+  const { pb } = harness({ views: [namedView(), namedView(), blind] });
+  const plan = await pb.dryRun('restart_daemon');
+  assert.equal((await pb.apply('restart_daemon', plan.token, 't')).ok, false);
+});
+
+test('plan [market#7 P1-4]: expected bots include fleet names joined through observed appIds', async () => {
+  const { pb } = harness({ views: [namedView()] });
+  assert.deepEqual((await pb.dryRun('restart_daemon')).plan.bots, ['botmux-0', 'botmux-1', 'botmux-claude']);
+});
+
+// ---- market#7 P1-5: claim/execute split for background jobs ------------------
+
+test('claim [market#7 P1-5]: claim is synchronous, single-use, and blocks a second apply and a new dry run', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const { pb, calls } = harness({ views: [namedView(), namedView(), after] });
+  const plan = await pb.dryRun('restart_daemon');
+  const claim = pb.claim('restart_daemon', plan.token);
+  assert.equal(claim.ok, true);
+  assert.equal(pb.claim('restart_daemon', plan.token).reason, 'invalid_or_expired_token');
+  assert.equal((await pb.dryRun('restart_daemon')).reason, 'apply_in_progress');
+  assert.deepEqual(await pb.execute('restart_daemon', claim.entry, 't'), { ok: true, verified: true, bots: 3 });
+  assert.equal(calls.filter(a => a[0] === 'restart').length, 1);
+});
+
+test('plan [review v0.1.2]: a dry run that finishes after an apply started issues no token', async () => {
+  const after = namedView({ pids: { 'botmux-0': 200, 'botmux-1': 201, 'botmux-claude': 301 } });
+  const { pb } = harness({ views: [namedView(), namedView(), after] });
+  const planA = await pb.dryRun('restart_daemon');
+  // Second dry run is still collecting when the apply claims the slot.
+  const origDry = pb.dryRun('restart_daemon');
+  const claim = pb.claim('restart_daemon', planA.token);
+  assert.equal(claim.ok, true);
+  const planB = await origDry;
+  assert.equal(planB.reason, 'apply_in_progress');
+  assert.equal(planB.token, undefined);
+  await pb.execute('restart_daemon', claim.entry, 't');
+});
+
+test('guard [review v0.1.2]: two observed daemons for one app make the state unknown', () => {
+  const r = restartSafety(withOrphan(namedView(), 'cli_0')(), []);
+  assert.ok(r.unknown.includes('observe_daemon_unmapped:duplicate:cli_0'), JSON.stringify(r.unknown));
 });

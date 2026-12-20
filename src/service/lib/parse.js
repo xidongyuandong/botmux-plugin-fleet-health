@@ -1,8 +1,11 @@
 // Parsers for botmux CLI output. Pure functions: no I/O, safe to unit test.
 
 // Bot daemons are `botmux-<name>`: onboarding numbers them (`botmux-0`) but a
-// user-chosen name is first class (`botmux-claude`, `botmux-Claude-Neon`).
-const STATUS_ROW = /^\s+(botmux-[A-Za-z0-9._-]+)\s+(\d+|-)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/;
+// user-chosen name is first class (`botmux-claude`, `botmux-Claude-Neon`,
+// `botmux-客服一号`). The name class matches the host's normalizeBotProcessName
+// (`[^\p{L}\p{N}_.-]+` -> `-`), so any Unicode letter or digit is allowed.
+export const BOT_NAME_CHARS = '[\\p{L}\\p{N}_.-]+';
+const STATUS_ROW = new RegExp(`^\\s+(botmux-${BOT_NAME_CHARS})\\s+(\\d+|-)\\s+(\\S+)\\s+(\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(.*)$`, 'u');
 // Supervisor-managed processes that share the prefix but are not bots.
 const INFRA_NAMES = new Set(['botmux-dashboard']);
 

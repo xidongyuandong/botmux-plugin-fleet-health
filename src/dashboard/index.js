@@ -4,6 +4,11 @@
 // tokens. Raw log lines, evidence and audit entries keep their original text.
 
 const REFRESH_MS = 10_000;
+// Repair jobs run in the service; the page polls them. The deadline covers the
+// longest apply (120 s restart + 180 s verification + re-checks) with margin.
+const JOB_POLL_MS = 1_500;
+const JOB_DEADLINE_MS = 8 * 60_000;
+const JOB_MAX_POLL_FAILURES = 10;
 
 const T = {
   zh: {
@@ -41,6 +46,8 @@ const T = {
     confirm: '{0} 预演计划：\n\n{1}\n\n涉及机器人：{2}\n当前没有正在执行的真实任务。确认执行？',
     applied: '{0} 已执行并验证（{1} 个机器人在线且已连接）。',
     notCompleted: '{0} 未完成：{1}',
+    problems: '未通过验证的机器人：',
+    jobRunning: '修复正在执行（{0}），完成前不能再次发起。',
     sessionCount: { idle: '空闲', working: '执行中', not_running: '未运行', closed: '已关闭', unknown: '未知' },
     botStatus: { online: '在线', stopped: '已停止', errored: '异常', offline: '离线' },
     ws: { connected: '已连接', connecting: '连接中', offline: '离线', disconnected: '已断开', unknown: '未知' },
@@ -56,8 +63,13 @@ const T = {
       state_unknown: '机群状态无法确认', active_turns: '有任务正在执行', invalid_or_expired_token: '确认已过期，请重新预演',
       apply_in_progress: '已有修复在执行', command_failed: '重启命令失败', not_verified_within_timeout: '规定时间内未验证成功',
       unknown_playbook: '未知修复项', token_required: '缺少确认凭据',
+      plugin_service_timeout: '健康服务响应超时', job_poll_failed: '无法读取修复任务状态，请查看审计日志', job_still_running: '修复仍在执行，请稍后查看审计日志', job_not_found: '找不到修复任务（服务可能已重启），请查看审计日志',
+      unauthorized: '未授权', internal_error: '服务内部错误',
     },
-    why: { queued_input: '有排队消息', liveness_not_proven: '进程状态未确认', turn_running: '任务执行中', turn_state_unknown: '任务状态未知' },
+    why: {
+      queued_input: '有排队消息', liveness_not_proven: '进程状态未确认', turn_running: '任务执行中', turn_state_unknown: '任务状态未知',
+      missing: '重启后未出现', not_replaced: '进程未更换', not_online: '不在线', not_connected: '飞书未连接', unmapped_daemon: '无法对应到已知机器人的守护进程',
+    },
     kind: {
       transport_down: '无法获取守护进程状态', observe_unavailable: '会话观测不可用', bot_offline: '机器人离线',
       ws_reconnect_storm: '频繁重连', crash_loop: '反复崩溃重启', version_drift: '版本不一致', stale_working: '会话卡在执行中',
@@ -99,6 +111,8 @@ const T = {
     confirm: 'Dry run for {0}:\n\n{1}\n\nBots: {2}\nNo real turn is running right now. Apply?',
     applied: '{0} applied and verified ({1} bots online and connected).',
     notCompleted: '{0} not completed: {1}',
+    problems: 'Bots that failed verification:',
+    jobRunning: 'A repair is running ({0}); wait for it to finish.',
     sessionCount: { idle: 'idle', working: 'working', not_running: 'not running', closed: 'closed', unknown: 'unknown' },
     botStatus: { online: 'online', stopped: 'stopped', errored: 'errored', offline: 'offline' },
     ws: { connected: 'connected', connecting: 'connecting', offline: 'offline', disconnected: 'disconnected', unknown: 'unknown' },
@@ -108,8 +122,13 @@ const T = {
       state_unknown: 'fleet state unknown', active_turns: 'turns are running', invalid_or_expired_token: 'confirmation expired, run the dry run again',
       apply_in_progress: 'another repair is in progress', command_failed: 'restart command failed', not_verified_within_timeout: 'not verified within the timeout',
       unknown_playbook: 'unknown repair', token_required: 'confirmation token missing',
+      plugin_service_timeout: 'health service timed out', job_poll_failed: 'could not read the repair job; check the audit log', job_still_running: 'the repair is still running; check the audit log later', job_not_found: 'repair job not found (the service may have restarted); check the audit log',
+      unauthorized: 'unauthorized', internal_error: 'internal service error',
     },
-    why: { queued_input: 'queued input', liveness_not_proven: 'liveness not proven', turn_running: 'turn running', turn_state_unknown: 'turn state unknown' },
+    why: {
+      queued_input: 'queued input', liveness_not_proven: 'liveness not proven', turn_running: 'turn running', turn_state_unknown: 'turn state unknown',
+      missing: 'missing after restart', not_replaced: 'process not replaced', not_online: 'not online', not_connected: 'Feishu not connected', unmapped_daemon: 'daemon not tied to a known bot',
+    },
     kind: {
       transport_down: 'daemon status unavailable', observe_unavailable: 'session observation unavailable', bot_offline: 'bot offline',
       ws_reconnect_storm: 'reconnect storm', crash_loop: 'crash loop', version_drift: 'version drift', stale_working: 'session stuck in working',
@@ -161,7 +180,10 @@ const sev = { critical: 'var(--danger, #d83a48)', warning: 'var(--warning, #c27c
 export default function PluginDashboard({ api }) {
   const React = api.react;
   const h = React.createElement;
-  const { useCallback, useEffect, useState } = React;
+  const { useCallback, useEffect, useRef, useState } = React;
+  // Polling stops on unmount, so a late dry-run result never opens a confirm.
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const [loc, setLoc] = useState(() => hostLocale());
   const [state, setState] = useState(null);
@@ -192,12 +214,40 @@ export default function PluginDashboard({ api }) {
     const res = await api.serviceFetch(path, init);
     const body = await res.json().catch(() => ({ ok: false, reason: `http_${res.status}` }));
     if (!res.ok && body.ok !== false) return { ok: false, reason: `http_${res.status}` };
+    // The host proxy reports its own failures as `error` (e.g. 504
+    // plugin_service_timeout); the service uses `reason`.
+    if (body.ok === false && body.reason == null) return { ...body, reason: body.error ?? `http_${res.status}` };
     return body;
   }, [api]);
 
   const post = (path, body) => getJson(path, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}),
   });
+
+  /**
+   * POST a repair step and wait for its background job. A failed poll (proxy
+   * hiccup) is retried; the request itself is never re-sent, so an apply runs
+   * at most once.
+   */
+  async function runJob(path, body) {
+    const started = await post(path, body);
+    // A refusal (e.g. 409 apply_in_progress) may name another job; never poll it as ours.
+    if (started.ok === false || !started.job) return started;
+    const deadline = Date.now() + JOB_DEADLINE_MS;
+    let job = started.job;
+    let failures = 0;
+    while (job.status !== 'done') {
+      if (!mounted.current) return { ok: false, reason: 'cancelled' };
+      if (Date.now() > deadline) return { ok: false, reason: 'job_still_running' };
+      await new Promise(r => setTimeout(r, JOB_POLL_MS));
+      const polled = await getJson(`/api/jobs/${job.id}`).catch(() => null);
+      if (polled?.ok) { job = polled.job; failures = 0; continue; }
+      if (polled?.reason === 'job_not_found' || polled?.reason === 'unauthorized') return { ok: false, reason: polled.reason };
+      // Transient proxy errors are retried, a persistent failure is reported.
+      if (++failures >= JOB_MAX_POLL_FAILURES) return { ok: false, reason: polled?.reason ?? 'job_poll_failed' };
+    }
+    return job.result ?? { ok: false, reason: 'internal_error' };
+  }
 
   const refresh = useCallback(async () => {
     try {
@@ -235,8 +285,9 @@ export default function PluginDashboard({ api }) {
     setNotice(null);
     const name = label('playbook', id);
     try {
-      const plan = await post(`/api/playbooks/${id}/dry-run`);
-      if (!plan.ok) {
+      const plan = await runJob(`/api/playbooks/${id}/dry-run`);
+      if (plan.reason === 'cancelled') return;
+      if (!plan.ok || !plan.plan) {
         const blocking = plan.plan?.blocking?.map(b => `${String(b.sessionId).slice(0, 8)} (${b.bot}, ${label('why', b.why)})`).join('\n') ?? '';
         const unknown = [...(plan.plan?.unknown ?? []), ...(plan.detail ?? [])].join('\n');
         setNotice({ kind: 'warn', text: [
@@ -249,10 +300,11 @@ export default function PluginDashboard({ api }) {
       const steps = plan.plan.steps.map((s, n) => `${n + 1}. ${t.step?.[s] ?? s}`).join('\n');
       const ok = window.confirm(fmt(t.confirm, name, steps, plan.plan.bots.join(', ')));
       if (!ok) { setNotice({ kind: 'info', text: t.cancelled }); return; }
-      const result = await post(`/api/playbooks/${id}/apply`, { token: plan.token });
+      const result = await runJob(`/api/playbooks/${id}/apply`, { token: plan.token });
+      const problems = (result.problems ?? []).map(p => `${p.name} (${label('why', p.why)})`).join('\n');
       setNotice(result.ok
         ? { kind: 'ok', text: fmt(t.applied, name, result.bots) }
-        : { kind: 'warn', text: fmt(t.notCompleted, name, label('reason', result.reason)) });
+        : { kind: 'warn', text: [fmt(t.notCompleted, name, label('reason', result.reason)), problems && `${t.problems}\n${problems}`].filter(Boolean).join('\n') });
     } finally {
       setBusy(null);
       refresh();
@@ -282,6 +334,7 @@ export default function PluginDashboard({ api }) {
     ),
     (state.checkError || state.dataStale) && h('div', { style: { ...box, color: sev.critical, background: 'var(--danger-soft, transparent)' } },
       state.checkError ? fmt(t.degradedFailed, state.consecutiveFailures, state.checkError) : t.degradedStale),
+    state.activeJob && !busy && h('div', { style: { ...box, color: sev.warning } }, fmt(t.jobRunning, label('playbook', state.activeJob.playbook))),
     notice && h('pre', { style: { ...box, whiteSpace: 'pre-wrap', fontFamily: 'inherit', color: notice.kind === 'ok' ? 'var(--success, #1a7f37)' : notice.kind === 'warn' ? sev.warning : 'var(--fg, inherit)' } }, notice.text),
 
     h('div', { style: box },
@@ -310,7 +363,7 @@ export default function PluginDashboard({ api }) {
         h('details', null, h('summary', { style: { cursor: 'pointer' } }, t.evidence), h('pre', { style: { ...mono, whiteSpace: 'pre-wrap', margin: 0 } }, JSON.stringify(i.evidence, null, 2))),
         h('div', { style: { marginTop: 4 } },
           i.status !== 'acknowledged' && h('button', { style: btn, onClick: () => ack(i.fingerprint) }, t.acknowledge),
-          i.suggestedPlaybook && h('button', { style: btn, disabled: !!busy, onClick: () => runPlaybook(i.suggestedPlaybook) },
+          i.suggestedPlaybook && h('button', { style: btn, disabled: !!busy || !!state.activeJob, onClick: () => runPlaybook(i.suggestedPlaybook) },
             busy === i.suggestedPlaybook ? t.working : fmt(t.repair, label('playbook', i.suggestedPlaybook))),
         ),
       )),

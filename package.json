@@ -1,6 +1,6 @@
 {
   "name": "botmux-plugin-fleet-health",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Botmux plugin: fleet health monitor with evidence-backed incidents and confirmation-gated repairs.",
   "type": "module",
   "scripts": {

@@ -15,6 +15,8 @@ if (cmd === '--version') { process.stdout.write(`${view.version ?? '3.59.40'}\n`
 if (cmd === 'status') { process.stdout.write(view.status); process.exit(view.statusExit ?? 0); }
 if (cmd === 'observe') { process.stdout.write(JSON.stringify(view.observe)); process.exit(0); }
 if (cmd === 'restart') {
+  // A slow restart, as on a real fleet: blocks like the real command does.
+  if (scenario.restartDelayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, scenario.restartDelayMs);
   if (scenario.restartExit) { process.stderr.write('restart failed\n'); process.exit(scenario.restartExit); }
   writeFileSync(`${file}.restarted`, '1');
   process.exit(0);

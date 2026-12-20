@@ -5,7 +5,7 @@ incidents, shows them on a Dashboard page, and offers repairs that only run
 after a dry run and an explicit confirmation.
 
 - **Status:** derived project (not official Botmux). Scaffolded with
-  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.1.
+  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.2.
 - **Package:** `botmux-plugin-fleet-health`, plugin id `fleet-health`. Not published to npm.
 - **Tested against:** Botmux 3.59.40 on macOS (tmux backend).
 
@@ -25,7 +25,7 @@ persistent part of Botmux.
 | Host Service (`mode: auto`, `127.0.0.1:9360` only) | Every 60 s: `botmux status`, `botmux observe --active`, `fleet-state.json`, new daemon-log lines (byte cursors, first run is a baseline), tmux pane + process tree only for stale-working candidates |
 | Detectors | `transport_down`, `observe_unavailable`, `bot_offline` (incl. Feishu not connected after a 3 min grace), `ws_reconnect_storm`, `crash_loop`, `version_drift`, `stale_working`, `queue_blocked`, `log_error_burst`, `submit_unconfirmed` |
 | Incidents | Fingerprinted, deduplicated, `open → acknowledged → resolved`; log-derived ones stay open until acknowledged or 24 h |
-| Repair `restart_daemon` | Never automatic. Dry run returns the plan and a single-use 5-minute token, and is refused while any real turn is running (confirmed-stale sessions excluded). Apply re-checks with the full `botmux observe`, runs `botmux restart`, then counts as verified only when every expected bot (bot rows before the restart plus every `fleet-state.json` entry with an appId) has a row again, runs a new process, and is online and connected; otherwise it returns the missing or unhealthy bots |
+| Repair `restart_daemon` | Never automatic. Dry run returns the plan and a single-use 5-minute token, and is refused while any real turn is running (confirmed-stale sessions excluded). Apply re-checks with the full `botmux observe`, runs `botmux restart`, then counts as verified only when every expected bot (bot rows before the restart, every `fleet-state.json` entry with an appId, and every observed daemon, joined by appId) has a row again, runs a new process, and is online and connected, and no observed daemon is left unmapped; otherwise it returns the missing or unhealthy bots. Dry run and apply run as background jobs (`202` + job id, polled via `GET /api/jobs/:id`) because they can outlast the Dashboard proxy's 30 s response limit; retrying an apply returns the same job, so the restart runs at most once |
 | Dashboard `#/plugins/fleet-health` | Status, bots, incidents with evidence, acknowledge / repair buttons, redacted live log, audit log. Reaches the service only through the Dashboard's admin + CSRF proxy |
 | CLI | `botmux fleet-health:status`, `botmux fleet-health:incidents [--all]` |
 
@@ -36,15 +36,19 @@ held across checks for at least 60 s. Without that evidence it stays `info`
 and offers no repair.
 
 Bot daemons are the `botmux-<name>` rows of `botmux status`, numbered or
-custom-named (`botmux-claude`). `fleet-state.json` decides what is a bot: an
-entry without an appId (such as `botmux-dashboard`) is infrastructure.
+custom-named with any Unicode letters or digits, as the host allows
+(`botmux-claude`, `botmux-客服一号`). `fleet-state.json` decides what is a bot:
+an entry without an appId (such as `botmux-dashboard`) is infrastructure.
 
 The restart guard refuses on any unknown state (failed `status`/`observe`, a
 failed daemon probe, fewer observed daemons than running bots, a
-`fleet-state.json` bot without a `status` row) and passes only sessions proven
+`fleet-state.json` bot without a `status` row, an observed daemon whose appId
+belongs to no `fleet-state.json` bot — or, without fleet-state, more observed
+daemons than bot rows) and passes only sessions proven
 idle, dormant, closed, or confirmed stale without queued input.
 
-Mutating service routes (`POST /api/check`, acknowledge, dry run, apply)
+Mutating service routes (`POST /api/check`, acknowledge, dry run, apply) and
+job results (`GET /api/jobs/:id`, which carry the one-time dry-run token)
 require the per-plugin token the host injects as
 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN`, sent by the Dashboard proxy as
 `Authorization: Bearer …`; without a configured token they return 503. Read
@@ -58,7 +62,7 @@ proven fix — the root cause belongs upstream).
 ## Install
 
 ```bash
-botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.1
+botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.2
 botmux plugin enable fleet-health
 botmux plugin service start fleet-health   # mode=auto: also starts with `botmux start`
 ```
@@ -69,7 +73,7 @@ Then open the Dashboard page `#/plugins/fleet-health`.
 
 ```bash
 npm install
-npm test                     # build + manifest validation + 89 unit/e2e tests
+npm test                     # build + manifest validation + 108 unit/e2e tests
 botmux plugin install . --link && botmux plugin enable fleet-health
 botmux plugin service start fleet-health
 ```
@@ -79,6 +83,26 @@ Logs and `fleet-state.json` are read from the Botmux config directory: the
 `BOTMUX_HEALTH_ROOT` override, else two levels above the plugin home, else two
 levels above the `botmux` binary. tmux panes are read on the socket named by
 `BOTMUX_TMUX_SOCKET` (default `botmux`), as the host does.
+
+## Changes in 0.1.2
+
+Fixes from the re-review of 0.1.1 (botmux-ai/plugin-market#7):
+
+- Bot names with Unicode letters or digits (`botmux-客服一号`) are monitored and
+  verified. 0.1.1 accepted only ASCII names, so such a bot had no incidents and
+  the restart guard refused with `status_row_missing`.
+- An observed daemon that maps to no known bot refuses the restart
+  (`observe_daemon_unmapped:<appId>`), and one that shows up only after the
+  restart is reported as `unmapped_daemon` instead of `verified`. Verification
+  also waits for a readable `observe`.
+- Dry run and apply answer at once with a background job instead of holding
+  the request open; the Dashboard polls the job. In 0.1.1 an apply longer than
+  the Dashboard proxy's 30 s limit returned `504 plugin_service_timeout` while
+  the restart went on in the background. A retried apply returns the same job,
+  and a dry run during a running apply is refused.
+- The Dashboard shows the proxy's own errors (`error` field) instead of an empty
+  reason, lists the bots that failed verification, and keeps the repair button
+  disabled while a repair job runs (also after a page reload).
 
 ## Changes in 0.1.1
 

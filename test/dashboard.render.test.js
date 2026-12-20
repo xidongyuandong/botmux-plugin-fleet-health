@@ -173,3 +173,75 @@ test('dashboard i18n: zh confirmation dialog and refusal reasons are localised',
   document.documentElement.lang = '';
   await act(async () => root.unmount());
 });
+
+// ---- market#7 P1-5: background jobs, proxy errors, per-bot problems ----------
+
+const offline = { fingerprint: 'off', kind: 'bot_offline', subject: 'botmux-0', severity: 'critical', status: 'open', summary: 'down', evidence: {}, suggestedPlaybook: 'restart_daemon', firstSeenAt: 1, lastSeenAt: 2 };
+
+test('dashboard [market#7 P1-5]: dry run and apply are polled as jobs; apply is posted once; problems are listed', { timeout: 20_000 }, async () => {
+  window.confirm = () => true;
+  const planResult = { ok: true, token: 'c'.repeat(32), plan: { steps: ['botmux restart'], bots: ['botmux-0', 'botmux-客服一号'], blocking: [], unknown: [] } };
+  const applyResult = { ok: false, reason: 'not_verified_within_timeout', problems: [{ name: 'botmux-客服一号', why: 'not_replaced' }, { name: 'cli_extra', why: 'unmapped_daemon' }] };
+  let applyPolls = 0;
+  const { api, calls } = mockApi({
+    ...base,
+    'GET /api/incidents': { ok: true, incidents: [offline] },
+    'POST /api/playbooks/restart_daemon/dry-run': { ok: true, job: { id: 'd'.repeat(24), status: 'running' } },
+    [`GET /api/jobs/${'d'.repeat(24)}`]: { ok: true, job: { id: 'd'.repeat(24), status: 'done', result: planResult } },
+    'POST /api/playbooks/restart_daemon/apply': { ok: true, job: { id: 'e'.repeat(24), status: 'running' } },
+    // Still running on the first poll, done on the second.
+    [`GET /api/jobs/${'e'.repeat(24)}`]: () => (++applyPolls < 2
+      ? { ok: true, job: { id: 'e'.repeat(24), status: 'running' } }
+      : { ok: true, job: { id: 'e'.repeat(24), status: 'done', result: applyResult } }),
+  });
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  await act(async () => { repair.click(); await new Promise(r => setTimeout(r, 5_500)); });
+  assert.equal(calls.filter(c => c[0] === 'POST' && c[1].endsWith('/apply')).length, 1, 'apply posted exactly once');
+  assert.ok(applyPolls >= 2);
+  assert.match(el.textContent, /not verified within the timeout/);
+  assert.match(el.textContent, /botmux-客服一号 \(process not replaced\)/);
+  assert.match(el.textContent, /cli_extra \(daemon not tied to a known bot\)/);
+  await act(async () => root.unmount());
+});
+
+test('dashboard [market#7 P1-5]: a proxy 504 `error` field is shown, not swallowed', async () => {
+  const { api } = mockApi({
+    ...base,
+    'GET /api/incidents': { ok: true, incidents: [offline] },
+    'POST /api/playbooks/restart_daemon/dry-run': { ok: false, error: 'plugin_service_timeout' },
+  });
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  await act(async () => { repair.click(); await new Promise(r => setTimeout(r, 30)); });
+  assert.match(el.textContent, /Dry run refused: health service timed out/);
+  assert.doesNotMatch(el.textContent, /undefined/);
+  await act(async () => root.unmount());
+});
+
+test('dashboard [market#7 P1-5]: a running job (e.g. after a reload) disables repair buttons', async () => {
+  const { api } = mockApi({
+    ...base,
+    'GET /api/state': { ...base['GET /api/state'], openIncidents: 1, activeJob: { id: 'e'.repeat(24), kind: 'apply', playbook: 'restart_daemon', startedAt: 1 } },
+    'GET /api/incidents': { ok: true, incidents: [offline] },
+  });
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  assert.equal(repair.disabled, true);
+  assert.match(el.textContent, /A repair is running \(restart_daemon\)/);
+  await act(async () => root.unmount());
+});
+
+test('dashboard [review v0.1.2]: a 409 refusal that names another job is shown, not polled as a plan', async () => {
+  const { api, calls } = mockApi({
+    ...base,
+    'GET /api/incidents': { ok: true, incidents: [offline] },
+    'POST /api/playbooks/restart_daemon/dry-run': { ok: false, reason: 'apply_in_progress', job: { id: 'f'.repeat(24), status: 'running' } },
+  });
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  await act(async () => { repair.click(); await new Promise(r => setTimeout(r, 30)); });
+  assert.match(el.textContent, /Dry run refused: another repair is in progress/);
+  assert.ok(!calls.some(c => c[1].startsWith('/api/jobs/')));
+  await act(async () => root.unmount());
+});

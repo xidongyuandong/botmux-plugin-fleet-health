@@ -3,6 +3,7 @@ import { checkBearer, SERVICE_TOKEN_ENV } from './lib/auth.js';
 import { collect, resolvePaths, run } from './lib/collect.js';
 import { DEFAULTS, detect, reconcile } from './lib/detect.js';
 import { readNewLogLines } from './lib/logs.js';
+import { createJobs } from './lib/jobs.js';
 import { createPlaybooks } from './lib/playbooks.js';
 import { redact } from './lib/redact.js';
 import { createStore } from './lib/store.js';
@@ -91,6 +92,14 @@ const playbooks = createPlaybooks({
   getIncidents: () => state.incidents,
 });
 
+const jobs = createJobs({ redact });
+
+/** Running job without its result (the result may hold a one-time token). */
+function activeJobSummary() {
+  const j = jobs.running();
+  return j ? { id: j.id, kind: j.kind, playbook: j.playbook, startedAt: j.startedAt } : null;
+}
+
 function summary() {
   const sessions = (latest?.observe?.daemons ?? []).flatMap(d => d.sessions);
   const count = {};
@@ -112,6 +121,8 @@ function summary() {
     bots: latest?.statusRows ?? [],
     sessionCounts: count,
     openIncidents: state.incidents.filter(i => i.status !== 'resolved').length,
+    // Lets a reloaded Dashboard keep repair buttons disabled while one runs.
+    activeJob: activeJobSummary(),
   };
 }
 
@@ -138,7 +149,9 @@ const server = createServer(async (req, res) => {
   if (!ALLOWED_HOSTS.has(String(req.headers.host ?? ''))) return send(res, 421, { ok: false, reason: 'host_not_allowed' });
   const url = new URL(req.url ?? '/', 'http://localhost');
   const p = url.pathname;
-  if (req.method !== 'GET') {
+  // Job results carry the one-time dry-run token, so reading them needs the
+  // host token as well (the Dashboard proxy sends it on every request).
+  if (req.method !== 'GET' || p.startsWith('/api/jobs/')) {
     const auth = checkBearer(req.headers.authorization, serviceToken);
     if (auth === 'not_configured') return send(res, 503, { ok: false, reason: 'auth_not_configured' });
     if (auth !== 'ok') return send(res, 401, { ok: false, reason: 'unauthorized' });
@@ -179,15 +192,37 @@ const server = createServer(async (req, res) => {
       store.audit({ event: 'incident_acknowledged', fingerprint: fp });
       return send(res, 200, { ok: true });
     }
+    const job = /^\/api\/jobs\/([0-9a-f]{24})$/.exec(p);
+    if (req.method === 'GET' && job) {
+      const found = jobs.get(job[1]);
+      return found ? send(res, 200, { ok: true, job: found }) : send(res, 404, { ok: false, reason: 'job_not_found' });
+    }
+    // Dry run and apply both outlast the Dashboard proxy's 30 s header limit
+    // (fresh full collection; restart + up to 180 s of verification), so they
+    // answer 202 with a job and run in the background.
     const pb = /^\/api\/playbooks\/([a-z_]+)\/(dry-run|apply)$/.exec(p);
     if (req.method === 'POST' && pb) {
       const [, id, action] = pb;
       const body = await readJson(req);
-      if (action === 'dry-run') return send(res, 200, await playbooks.dryRun(id));
+      if (!playbooks.list().some(pbk => pbk.id === id)) return send(res, 404, { ok: false, reason: 'unknown_playbook' });
+      if (action === 'dry-run') {
+        if (jobs.running('apply')) return send(res, 409, { ok: false, reason: 'apply_in_progress' });
+        // A dry run of the same playbook already in flight is reused rather than queued twice.
+        const pending = jobs.running('dry-run', id);
+        if (pending) return send(res, 202, { ok: true, job: pending });
+        return send(res, 202, { ok: true, job: jobs.start({ kind: 'dry-run', playbook: id }, () => playbooks.dryRun(id)).job });
+      }
       if (typeof body.token !== 'string' || !/^[0-9a-f]{32}$/.test(body.token)) return send(res, 400, { ok: false, reason: 'token_required' });
+      // A retried apply (e.g. after a proxy timeout) returns the job its token
+      // already started; the restart never runs twice.
+      const key = `apply:${id}:${body.token}`;
+      const previous = jobs.find(key);
+      if (previous) return send(res, 202, { ok: true, job: previous });
+      const claim = playbooks.claim(id, body.token);
+      if (!claim.ok) return send(res, 409, claim);
       // The actor is not client-asserted: every mutating call arrives through
       // the admin-authenticated Dashboard proxy.
-      return send(res, 200, await playbooks.apply(id, body.token, 'dashboard-admin'));
+      return send(res, 202, { ok: true, job: jobs.start({ kind: 'apply', playbook: id, key }, () => playbooks.execute(id, claim.entry, 'dashboard-admin')).job });
     }
     return send(res, 404, { ok: false, reason: 'not_found' });
   } catch (err) {

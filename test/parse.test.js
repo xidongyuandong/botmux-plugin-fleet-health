@@ -65,3 +65,22 @@ test('status [market#7 P1]: fleet-state is authoritative for which rows are bots
   assert.ok(parseStatusText(STATUS_NAMED, { fleet: { 'botmux-0': FLEET_NAMED['botmux-0'] } })
     .some(r => r.name === 'botmux-claude'));
 });
+
+test('status [market#7 P1-3]: Unicode custom names (host normalizeBotProcessName keeps \\p{L}\\p{N}) are parsed', () => {
+  const text = `  NAME                         PID  STATUS   ↺  EXIT  VERSION  LARK WS
+  botmux-0                   16165  online   0  -     3.59.40  connected attempts=1 last-inbound=—
+  botmux-Edenx-PIA开发者-Claude  3705156  online  0  -  0.0.0  connected attempts=0 last-inbound=—
+  botmux-客服一号                 77  stopped  2  1     -        offline
+  botmux-dashboard           16185  online   0  -     -        —
+`;
+  const fleet = {
+    'botmux-0': { appId: 'cli_0' }, 'botmux-Edenx-PIA开发者-Claude': { appId: 'cli_cjk' },
+    'botmux-客服一号': { appId: 'cli_kf' }, 'botmux-dashboard': { appId: null },
+  };
+  const rows = parseStatusText(text, { fleet });
+  assert.deepEqual(rows.map(r => r.name), ['botmux-0', 'botmux-Edenx-PIA开发者-Claude', 'botmux-客服一号']);
+  assert.equal(rows[1].pid, 3705156);
+  assert.equal(rows[2].status, 'stopped');
+  // Without fleet-state the Unicode bot rows are still kept, the dashboard is not.
+  assert.deepEqual(parseStatusText(text).map(r => r.name), ['botmux-0', 'botmux-Edenx-PIA开发者-Claude', 'botmux-客服一号']);
+});
