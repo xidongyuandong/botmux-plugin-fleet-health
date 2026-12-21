@@ -245,3 +245,62 @@ test('dashboard [review v0.1.2]: a 409 refusal that names another job is shown, 
   assert.ok(!calls.some(c => c[1].startsWith('/api/jobs/')));
   await act(async () => root.unmount());
 });
+
+// ---- market#7 re-review of v0.1.2: leaving the page cancels the flow --------
+
+/**
+ * Dry run returns a running job; its first poll is held until `release`.
+ * Returns the counters and the handle to finish that poll with a valid plan.
+ */
+function lateDryRun() {
+  let release;
+  const held = new Promise(r => { release = r; });
+  const counts = { confirm: 0, apply: 0, polls: 0 };
+  window.confirm = () => { counts.confirm++; return true; };
+  const plan = { ok: true, token: 'a'.repeat(32), plan: { steps: ['botmux restart'], bots: ['botmux-0'], blocking: [], unknown: [] } };
+  const { api } = mockApi({
+    ...base,
+    'GET /api/incidents': { ok: true, incidents: [offline] },
+    'POST /api/playbooks/restart_daemon/dry-run': { ok: true, job: { id: '1'.repeat(24), status: 'running' } },
+    'POST /api/playbooks/restart_daemon/apply': () => { counts.apply++; return { ok: true, job: { id: '2'.repeat(24), status: 'done', result: { ok: true, verified: true, bots: 1 } } }; },
+  });
+  // The job poll is held open until `release`, like a slow proxy round trip.
+  const serviceFetch = api.serviceFetch;
+  api.serviceFetch = async (path, init = {}) => {
+    const key = `${init.method ?? 'GET'} ${path.split('?')[0]}`;
+    if (key === `GET /api/jobs/${'1'.repeat(24)}`) {
+      counts.polls++;
+      await held;
+      return new Response(JSON.stringify({ ok: true, job: { id: '1'.repeat(24), status: 'done', result: plan } }), { status: 200 });
+    }
+    return serviceFetch(path, init);
+  };
+  return { api, counts, release };
+}
+
+test('dashboard [market#7 v0.1.2 P2]: a dry run that completes after unmount opens no confirmation and posts no apply', { timeout: 20_000 }, async () => {
+  const { api, counts, release } = lateDryRun();
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  // Click, wait until the first poll is in flight (held), then leave the page.
+  await act(async () => { repair.click(); await new Promise(r => setTimeout(r, 1_700)); });
+  assert.equal(counts.polls, 1, 'the poll is in flight before unmount');
+  await act(async () => root.unmount());
+  release();
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(counts.confirm, 0, 'no confirmation after unmount');
+  assert.equal(counts.apply, 0, 'no apply after unmount');
+});
+
+test('dashboard [market#7 v0.1.2 P2]: positive control - same sequence without unmount confirms and applies once', { timeout: 20_000 }, async () => {
+  const { api, counts, release } = lateDryRun();
+  const { el, root } = await render(api);
+  const repair = [...el.querySelectorAll('button')].find(b => /Repair/.test(b.textContent));
+  await act(async () => { repair.click(); await new Promise(r => setTimeout(r, 1_700)); });
+  assert.equal(counts.polls, 1);
+  await act(async () => { release(); await new Promise(r => setTimeout(r, 200)); });
+  assert.equal(counts.confirm, 1);
+  assert.equal(counts.apply, 1);
+  assert.match(el.textContent, /applied and verified/);
+  await act(async () => root.unmount());
+});

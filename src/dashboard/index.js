@@ -246,6 +246,9 @@ export default function PluginDashboard({ api }) {
       // Transient proxy errors are retried, a persistent failure is reported.
       if (++failures >= JOB_MAX_POLL_FAILURES) return { ok: false, reason: polled?.reason ?? 'job_poll_failed' };
     }
+    // The last poll may resolve after the page was left; a late result must
+    // never reach the confirmation or the apply.
+    if (!mounted.current) return { ok: false, reason: 'cancelled' };
     return job.result ?? { ok: false, reason: 'internal_error' };
   }
 
@@ -286,7 +289,8 @@ export default function PluginDashboard({ api }) {
     const name = label('playbook', id);
     try {
       const plan = await runJob(`/api/playbooks/${id}/dry-run`);
-      if (plan.reason === 'cancelled') return;
+      // Left the page while the dry run ran: no confirmation, no apply.
+      if (!mounted.current || plan.reason === 'cancelled') return;
       if (!plan.ok || !plan.plan) {
         const blocking = plan.plan?.blocking?.map(b => `${String(b.sessionId).slice(0, 8)} (${b.bot}, ${label('why', b.why)})`).join('\n') ?? '';
         const unknown = [...(plan.plan?.unknown ?? []), ...(plan.detail ?? [])].join('\n');
@@ -299,15 +303,21 @@ export default function PluginDashboard({ api }) {
       }
       const steps = plan.plan.steps.map((s, n) => `${n + 1}. ${t.step?.[s] ?? s}`).join('\n');
       const ok = window.confirm(fmt(t.confirm, name, steps, plan.plan.bots.join(', ')));
+      if (!mounted.current) return;
       if (!ok) { setNotice({ kind: 'info', text: t.cancelled }); return; }
       const result = await runJob(`/api/playbooks/${id}/apply`, { token: plan.token });
+      // An apply already started keeps running in the service (audit log); the
+      // closed page only stops following it.
+      if (!mounted.current) return;
       const problems = (result.problems ?? []).map(p => `${p.name} (${label('why', p.why)})`).join('\n');
       setNotice(result.ok
         ? { kind: 'ok', text: fmt(t.applied, name, result.bots) }
         : { kind: 'warn', text: [fmt(t.notCompleted, name, label('reason', result.reason)), problems && `${t.problems}\n${problems}`].filter(Boolean).join('\n') });
     } finally {
-      setBusy(null);
-      refresh();
+      if (mounted.current) {
+        setBusy(null);
+        refresh();
+      }
     }
   }
 

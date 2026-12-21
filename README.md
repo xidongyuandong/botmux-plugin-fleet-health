@@ -5,7 +5,7 @@ incidents, shows them on a Dashboard page, and offers repairs that only run
 after a dry run and an explicit confirmation.
 
 - **Status:** derived project (not official Botmux). Scaffolded with
-  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.2.
+  `botmux plugin init` (Botmux 3.59.40), then rewritten. Version 0.1.3.
 - **Package:** `botmux-plugin-fleet-health`, plugin id `fleet-health`. Not published to npm.
 - **Tested against:** Botmux 3.59.40 on macOS (tmux backend).
 
@@ -62,7 +62,7 @@ proven fix — the root cause belongs upstream).
 ## Install
 
 ```bash
-botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.2
+botmux plugin install github:xidongyuandong/botmux-plugin-fleet-health@v0.1.3
 botmux plugin enable fleet-health
 botmux plugin service start fleet-health   # mode=auto: also starts with `botmux start`
 ```
@@ -83,6 +83,16 @@ Logs and `fleet-state.json` are read from the Botmux config directory: the
 `BOTMUX_HEALTH_ROOT` override, else two levels above the plugin home, else two
 levels above the `botmux` binary. tmux panes are read on the socket named by
 `BOTMUX_TMUX_SOCKET` (default `botmux`), as the host does.
+
+## Changes in 0.1.3
+
+Fix from the re-review of 0.1.2 (botmux-ai/plugin-market#7):
+
+- Leaving the plugin page cancels a repair flow. In 0.1.2 a dry run whose last
+  poll finished after the page was left still opened the confirmation and,
+  if accepted, started the apply. Now a result that arrives after the page is
+  gone opens no confirmation and posts nothing; an apply that already started
+  keeps running in the service and is recorded in the audit log.
 
 ## Changes in 0.1.2
 
